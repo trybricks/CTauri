@@ -51,6 +51,7 @@ pub struct HelperBundleStatus {
   pub name: String,
   pub present: bool,
   pub info_plist_present: bool,
+  pub binary_present: bool,
 }
 
 /// Result of running `plutil -lint` on a single `Info.plist`.
@@ -65,6 +66,7 @@ pub struct PlistLintResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct CodesignStatus {
   pub checked: bool,
+  pub signed: Option<bool>,
   pub valid: Option<bool>,
   pub detail: String,
 }
@@ -78,6 +80,7 @@ pub struct BundleInspectionReport {
   pub info_plist_present: bool,
   pub main_binary_present: bool,
   pub cef_framework_present: bool,
+  pub cef_framework_binary_present: bool,
   pub helpers: Vec<HelperBundleStatus>,
   pub plist_lints: Vec<PlistLintResult>,
   pub codesign: CodesignStatus,
@@ -97,12 +100,19 @@ pub(crate) fn run_doctor_with_paths(
   default_cache_path: Option<&Path>,
 ) -> DoctorReport {
   let tools = vec![
+    check_command_version("rustc", "rustc", &["--version"]),
+    check_command_version("cargo-tauri", "cargo", &["tauri", "--version"]),
     check_command_version("cmake", "cmake", &["--version"]),
     check_command_version("ninja", "ninja", &["--version"]),
     check_cargo_nextest(),
     check_command_version("pnpm", "pnpm", &["--version"]),
     check_macos_tool("plutil", "/usr/bin/plutil", &["-help"]),
     check_macos_tool("codesign", "/usr/bin/codesign", &["-h"]),
+    if cfg!(target_os = "macos") {
+      check_command_version("xcode-select", "/usr/bin/xcode-select", &["-p"])
+    } else {
+      check_macos_tool("xcode-select", "/usr/bin/xcode-select", &["-p"])
+    },
   ];
 
   let mut cef_candidates = Vec::new();
@@ -342,10 +352,12 @@ pub fn inspect_bundle(bundle_path: &Path) -> BundleInspectionReport {
       info_plist_present: false,
       main_binary_present: false,
       cef_framework_present: false,
+      cef_framework_binary_present: false,
       helpers: Vec::new(),
       plist_lints: Vec::new(),
       codesign: CodesignStatus {
         checked: false,
+        signed: None,
         valid: None,
         detail: "Bundle Contents/ directory not found".to_string(),
       },
@@ -377,34 +389,55 @@ pub fn inspect_bundle(bundle_path: &Path) -> BundleInspectionReport {
   if !cef_framework_present {
     issues.push(format!("Missing {}", framework_dir.display()));
   }
+  let cef_framework_binary = framework_dir.join("Chromium Embedded Framework");
+  let cef_framework_binary_present = cef_framework_present && cef_framework_binary.is_file();
+  if cef_framework_present && !cef_framework_binary_present {
+    issues.push(format!(
+      "Missing CEF framework binary: {}",
+      cef_framework_binary.display()
+    ));
+  }
 
   let mut plist_paths_to_lint = Vec::new();
   if info_plist_present {
-    plist_paths_to_lint.push(info_plist_path.clone());
+    plist_paths_to_lint.push(info_plist_path);
   }
 
   let mut helpers = Vec::new();
   if let Some(bin_name) = &main_binary_name {
     for suffix in HELPER_SUFFIXES {
-      let helper_name = format!("{bin_name} Helper{suffix}.app");
+      let helper_bin = format!("{bin_name} Helper{suffix}");
+      let helper_name = format!("{helper_bin}.app");
       let helper_dir = frameworks_dir.join(&helper_name);
       let present = helper_dir.is_dir();
-      let helper_plist = helper_dir.join("Contents").join("Info.plist");
+      let helper_contents = helper_dir.join("Contents");
+      let helper_plist = helper_contents.join("Info.plist");
       let info_plist_ok = helper_plist.is_file();
+      let helper_exec = helper_contents.join("MacOS").join(&helper_bin);
+      let binary_present = present && helper_exec.is_file();
       if !present {
         issues.push(format!("Missing CEF helper bundle: {}", helper_dir.display()));
-      } else if !info_plist_ok {
-        issues.push(format!(
-          "Missing Info.plist in helper bundle: {}",
-          helper_plist.display()
-        ));
       } else {
-        plist_paths_to_lint.push(helper_plist);
+        if !info_plist_ok {
+          issues.push(format!(
+            "Missing Info.plist in helper bundle: {}",
+            helper_plist.display()
+          ));
+        } else {
+          plist_paths_to_lint.push(helper_plist);
+        }
+        if !binary_present {
+          issues.push(format!(
+            "Missing executable in helper bundle: {}",
+            helper_exec.display()
+          ));
+        }
       }
       helpers.push(HelperBundleStatus {
         name: helper_name,
         present,
         info_plist_present: info_plist_ok,
+        binary_present,
       });
     }
   } else {
@@ -421,13 +454,20 @@ pub fn inspect_bundle(bundle_path: &Path) -> BundleInspectionReport {
   }
 
   let codesign = verify_codesign(&app_root);
+  if codesign.valid == Some(false) {
+    issues.push(format!("codesign verification failed: {}", codesign.detail));
+  }
 
   let valid = info_plist_present
     && main_binary_present
     && cef_framework_present
+    && cef_framework_binary_present
     && helpers.len() == HELPER_SUFFIXES.len()
-    && helpers.iter().all(|h| h.present && h.info_plist_present)
+    && helpers
+      .iter()
+      .all(|h| h.present && h.info_plist_present && h.binary_present)
     && plist_lints.iter().all(|p| p.passed != Some(false))
+    && codesign.valid != Some(false)
     && issues.is_empty();
 
   BundleInspectionReport {
@@ -437,6 +477,7 @@ pub fn inspect_bundle(bundle_path: &Path) -> BundleInspectionReport {
     info_plist_present,
     main_binary_present,
     cef_framework_present,
+    cef_framework_binary_present,
     helpers,
     plist_lints,
     codesign,
@@ -539,20 +580,27 @@ fn verify_codesign(app_root: &Path) -> CodesignStatus {
     {
       Ok(output) if output.status.success() => CodesignStatus {
         checked: true,
+        signed: Some(true),
         valid: Some(true),
         detail: first_non_empty_line(&output.stderr)
           .or_else(|| first_non_empty_line(&output.stdout))
           .unwrap_or_else(|| "valid on disk".to_string()),
       },
-      Ok(output) => CodesignStatus {
-        checked: true,
-        valid: Some(false),
-        detail: first_non_empty_line(&output.stderr)
+      Ok(output) => {
+        let detail = first_non_empty_line(&output.stderr)
           .or_else(|| first_non_empty_line(&output.stdout))
-          .unwrap_or_else(|| format!("codesign exited with status {}", output.status)),
-      },
+          .unwrap_or_else(|| format!("codesign exited with status {}", output.status));
+        let unsigned = detail.to_ascii_lowercase().contains("not signed");
+        CodesignStatus {
+          checked: true,
+          signed: Some(!unsigned),
+          valid: if unsigned { None } else { Some(false) },
+          detail,
+        }
+      }
       Err(err) => CodesignStatus {
         checked: false,
+        signed: None,
         valid: None,
         detail: format!("failed to invoke codesign: {err}"),
       },
@@ -563,6 +611,7 @@ fn verify_codesign(app_root: &Path) -> CodesignStatus {
     let _ = app_root;
     CodesignStatus {
       checked: false,
+      signed: None,
       valid: None,
       detail: "codesign verification skipped (not running on macOS)".to_string(),
     }

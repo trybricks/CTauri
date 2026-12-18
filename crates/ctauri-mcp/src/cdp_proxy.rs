@@ -15,7 +15,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(35);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Session metadata written by a live CTauri app in `~/.ctauri/mcp/*.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +94,14 @@ pub fn is_pid_alive(pid: u32) -> bool {
   }
 }
 
+/// Checks whether the bridge loopback socket is accepting connections.
+pub(crate) fn is_session_reachable(addr_str: &str) -> bool {
+  let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+    return false;
+  };
+  TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok()
+}
+
 /// Lists all live MCP bridge sessions in `~/.ctauri/mcp/`, pruning stale files whose PID exited.
 pub fn list_sessions() -> Result<Vec<DiscoveredSession>, String> {
   let Some(dir) = mcp_sessions_dir() else {
@@ -143,7 +152,7 @@ fn load_and_prune_sessions(dir: &Path) -> Result<Vec<LoadedSession>, String> {
     let Ok(session) = serde_json::from_str::<SessionFile>(&raw) else {
       continue;
     };
-    if !is_pid_alive(session.pid) {
+    if !is_pid_alive(session.pid) || !is_session_reachable(&session.addr) {
       let _ = fs::remove_file(&path);
       continue;
     }

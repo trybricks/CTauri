@@ -270,7 +270,7 @@ Live CTauri apps expose session metadata files in `~/.ctauri/mcp/*.json`:
   "started_at_epoch_secs": 1700000000
 }
 ```
-`ctauri-mcp` discovers active sessions via `ctauri_list_sessions` (pruning dead PIDs) and proxies live tools (`ctauri_window_state`, `ctauri_dom_snapshot`, `ctauri_eval_js`, `ctauri_screenshot`, `ctauri_console_logs`, `ctauri_network_logs`, `ctauri_click`, `ctauri_type_text`) over `POST /mcp`.
+`ctauri-mcp` discovers active sessions via `ctauri_list_sessions` (pruning dead PIDs and unreachable sockets) and proxies live tools (`ctauri_window_state`, `ctauri_dom_snapshot`, `ctauri_eval_js`, `ctauri_screenshot`, `ctauri_console_logs`, `ctauri_network_logs`, `ctauri_click`, `ctauri_type_text`, `ctauri_press_key`) over `POST /mcp`.
 
 ## Release Security Guards
 - Disabled by default (`McpBridgeConfig::default().enabled == false`).

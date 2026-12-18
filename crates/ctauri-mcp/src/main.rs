@@ -79,9 +79,7 @@ pub(crate) fn handle_json_rpc_line(line: &str) -> Option<Value> {
   };
 
   // JSON-RPC 2.0 notifications omit `id`.
-  let Some(id) = id else {
-    return None;
-  };
+  let id = id?;
 
   let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -267,14 +265,21 @@ fn dispatch_tool(name: &str, args: Value) -> ToolOutcome {
       }
       proxy_to_bridge("cef_eval_js", args)
     }
-    "ctauri_screenshot" => proxy_to_bridge("cef_screenshot", args),
+    "ctauri_screenshot" => handle_screenshot(args),
     "ctauri_console_logs" => proxy_to_bridge("cef_console_logs", args),
     "ctauri_network_logs" => proxy_to_bridge("cef_network_logs", args),
     "ctauri_click" => {
-      if args.get("x").and_then(Value::as_f64).is_none()
-        || args.get("y").and_then(Value::as_f64).is_none()
-      {
-        return ToolOutcome::InvalidParams("missing required numeric fields 'x' and 'y'".into());
+      let has_selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+      let has_coords =
+        args.get("x").and_then(Value::as_f64).is_some()
+          && args.get("y").and_then(Value::as_f64).is_some();
+      if !has_selector && !has_coords {
+        return ToolOutcome::InvalidParams(
+          "provide either 'selector' or numeric fields 'x' and 'y'".into(),
+        );
       }
       proxy_to_bridge("cef_click", args)
     }
@@ -284,8 +289,130 @@ fn dispatch_tool(name: &str, args: Value) -> ToolOutcome {
       }
       proxy_to_bridge("cef_type_text", args)
     }
+    "ctauri_press_key" => {
+      if args
+        .get("key")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+      {
+        return ToolOutcome::InvalidParams("missing required non-empty string field 'key'".into());
+      }
+      proxy_to_bridge("cef_press_key", args)
+    }
     other => ToolOutcome::InvalidParams(format!("unknown tool: {other}")),
   }
+}
+
+fn handle_screenshot(mut args: Value) -> ToolOutcome {
+  let save_path = args
+    .as_object_mut()
+    .and_then(|map| map.remove("save_path"))
+    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+    .filter(|s| !s.is_empty());
+
+  let session = args
+    .as_object_mut()
+    .and_then(|map| map.remove("session"))
+    .and_then(|v| v.as_str().map(ToOwned::to_owned));
+
+  let result = match cdp_proxy::call_cdp_tool(session.as_deref(), "cef_screenshot", args) {
+    Ok(res) => res,
+    Err(err) => return ToolOutcome::ToolError(err),
+  };
+
+  let Some(path_str) = save_path else {
+    return ToolOutcome::Result(result);
+  };
+
+  if result.get("isError").and_then(Value::as_bool) == Some(true) {
+    return ToolOutcome::Result(result);
+  }
+
+  let Some(item) = result.get("content").and_then(|c| c.get(0)) else {
+    return ToolOutcome::ToolError("Screenshot response missing content item".into());
+  };
+  let Some(data_b64) = item.get("data").and_then(Value::as_str) else {
+    return ToolOutcome::ToolError("Screenshot response missing base64 'data'".into());
+  };
+  let mime_type = item
+    .get("mimeType")
+    .and_then(Value::as_str)
+    .unwrap_or("image/png");
+
+  let bytes = match decode_base64(data_b64) {
+    Ok(b) => b,
+    Err(err) => return ToolOutcome::ToolError(format!("Failed to decode screenshot base64: {err}")),
+  };
+
+  let dest = Path::new(&path_str);
+  if let Some(parent) = dest.parent()
+    && !parent.as_os_str().is_empty()
+    && let Err(err) = std::fs::create_dir_all(parent)
+  {
+    return ToolOutcome::ToolError(format!(
+      "Failed to create directory {}: {err}",
+      parent.display()
+    ));
+  }
+  if let Err(err) = std::fs::write(dest, &bytes) {
+    return ToolOutcome::ToolError(format!(
+      "Failed to write screenshot to {}: {err}",
+      dest.display()
+    ));
+  }
+
+  ToolOutcome::Result(pretty_json_result(&json!({
+    "saved": true,
+    "path": dest.display().to_string(),
+    "mime_type": mime_type,
+    "bytes": bytes.len(),
+  })))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+  let mut out = Vec::with_capacity(input.len() * 3 / 4);
+  let mut buf = 0u32;
+  let mut bits = 0u8;
+  let mut pad = 0u8;
+  let mut non_ws_len = 0usize;
+
+  for byte in input.bytes() {
+    if byte.is_ascii_whitespace() {
+      continue;
+    }
+    non_ws_len += 1;
+    if byte == b'=' {
+      pad += 1;
+      continue;
+    }
+    if pad > 0 {
+      return Err("unexpected data after base64 padding".to_string());
+    }
+    let val = match byte {
+      b'A'..=b'Z' => byte - b'A',
+      b'a'..=b'z' => byte - b'a' + 26,
+      b'0'..=b'9' => byte - b'0' + 52,
+      b'+' => 62,
+      b'/' => 63,
+      _ => return Err(format!("invalid base64 byte: 0x{byte:02x}")),
+    };
+    buf = (buf << 6) | u32::from(val);
+    bits += 6;
+    if bits >= 8 {
+      bits -= 8;
+      out.push((buf >> bits) as u8);
+      buf &= (1 << bits) - 1;
+    }
+  }
+
+  if !non_ws_len.is_multiple_of(4) || pad > 2 || (non_ws_len == 0 && pad > 0) {
+    return Err("invalid base64 length or padding".to_string());
+  }
+  let valid_tail = matches!((pad, bits), (0, 0) | (1, 2) | (2, 4));
+  if !valid_tail {
+    return Err("invalid base64 padding for trailing bits".to_string());
+  }
+  Ok(out)
 }
 
 fn proxy_to_bridge(cdp_tool_name: &str, mut args: Value) -> ToolOutcome {
@@ -423,7 +550,7 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_doctor",
-      "description": "Check availability/versions of cmake, ninja, cargo-nextest, pnpm, plutil, and codesign, and locate ready-to-use CEF_PATH distributions.",
+      "description": "Check availability/versions of rustc, cargo-tauri, cmake, ninja, cargo-nextest, pnpm, plutil, codesign, and xcode-select, and locate ready-to-use CEF_PATH distributions.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -436,7 +563,7 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_inspect_bundle",
-      "description": "Inspect a macOS .app bundle for CEF framework, all 5 Helper*.app bundles, plutil -lint status, and codesign --verify --deep --strict status.",
+      "description": "Inspect a macOS .app bundle for CEF framework & binary, all 5 Helper*.app bundles & executables, plutil -lint status, and codesign --verify --deep --strict status.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -450,7 +577,7 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_list_sessions",
-      "description": "List live CTauri mcp_bridge.rs sessions in ~/.ctauri/mcp/, automatically pruning stale PID session files.",
+      "description": "List live CTauri mcp_bridge.rs sessions in ~/.ctauri/mcp/, automatically pruning stale PID or unreachable socket session files.",
       "inputSchema": {
         "type": "object",
         "properties": {}
@@ -468,14 +595,14 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_dom_snapshot",
-      "description": "Proxy cef_dom_snapshot to a live CTauri CEF app to capture bounded outerHTML and interactive ARIA elements.",
+      "description": "Proxy cef_dom_snapshot to a live CTauri CEF app to capture bounded outerHTML and visible interactive ARIA elements with center coordinates.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "session": { "type": "string", "description": "Optional PID, window_label, or '<pid>:<window_label>'." },
           "selector": { "type": "string", "description": "Optional CSS selector to scope the snapshot." },
           "max_html_chars": { "type": "integer", "minimum": 0, "description": "Maximum outerHTML characters returned (default: 32768)." },
-          "include_interactive": { "type": "boolean", "description": "Include interactive element/ARIA summary (default: true)." }
+          "include_interactive": { "type": "boolean", "description": "Include visible interactive element/ARIA summary (default: true)." }
         }
       }
     },
@@ -495,7 +622,7 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_screenshot",
-      "description": "Proxy cef_screenshot to a live CTauri CEF app to capture a webview screenshot via CDP Page.captureScreenshot.",
+      "description": "Proxy cef_screenshot to a live CTauri CEF app to capture a webview screenshot via CDP Page.captureScreenshot, optionally cropped or saved to disk.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -503,13 +630,27 @@ fn tool_definitions() -> Value {
           "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default: png)." },
           "quality": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Compression quality for jpeg/webp (0-100)." },
           "from_surface": { "type": "boolean", "description": "Capture from surface (default: true)." },
-          "capture_beyond_viewport": { "type": "boolean", "description": "Capture beyond viewport (default: false)." }
+          "capture_beyond_viewport": { "type": "boolean", "description": "Capture beyond viewport (default: false)." },
+          "selector": { "type": "string", "description": "Optional CSS selector to crop the screenshot to that element." },
+          "clip": {
+            "type": "object",
+            "description": "Optional viewport clip region { x, y, width, height, scale? }.",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "width": { "type": "number" },
+              "height": { "type": "number" },
+              "scale": { "type": "number" }
+            },
+            "required": ["x", "y", "width", "height"]
+          },
+          "save_path": { "type": "string", "description": "Optional local file path to save the image to instead of returning base64 inline." }
         }
       }
     },
     {
       "name": "ctauri_console_logs",
-      "description": "Proxy cef_console_logs to read captured browser console entries from a live CTauri CEF app.",
+      "description": "Proxy cef_console_logs to read captured browser console, log, and uncaught exception entries from a live CTauri CEF app.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -522,13 +663,16 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_network_logs",
-      "description": "Proxy cef_network_logs to read captured network request and response events from a live CTauri CEF app.",
+      "description": "Proxy cef_network_logs to read captured network request, response, and failure events from a live CTauri CEF app.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "session": { "type": "string", "description": "Optional PID, window_label, or '<pid>:<window_label>'." },
           "url_contains": { "type": "string", "description": "Optional substring filter on URL." },
           "method": { "type": "string", "description": "Optional HTTP method filter (e.g. GET, POST)." },
+          "kind": { "type": "string", "enum": ["request", "response", "failed"], "description": "Optional event kind filter." },
+          "status": { "type": "integer", "description": "Optional HTTP status code filter (e.g. 200, 404, 500)." },
+          "resource_type": { "type": "string", "description": "Optional case-insensitive CDP resource type filter (e.g. Fetch, XHR, Document)." },
           "limit": { "type": "integer", "minimum": 0, "description": "Maximum number of recent entries to return." },
           "clear": { "type": "boolean", "description": "Clear buffered entries after reading (default: false)." }
         }
@@ -536,30 +680,45 @@ fn tool_definitions() -> Value {
     },
     {
       "name": "ctauri_click",
-      "description": "Proxy cef_click to dispatch a mouse click at viewport coordinates in a live CTauri CEF app.",
+      "description": "Proxy cef_click to dispatch a mouse move, press, and release click at a CSS selector or viewport coordinates in a live CTauri CEF app.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "session": { "type": "string", "description": "Optional PID, window_label, or '<pid>:<window_label>'." },
-          "x": { "type": "number", "description": "Viewport X coordinate." },
-          "y": { "type": "number", "description": "Viewport Y coordinate." },
+          "selector": { "type": "string", "description": "Optional CSS selector to scroll into view and click at its center." },
+          "x": { "type": "number", "description": "Viewport X coordinate (required unless 'selector' is provided)." },
+          "y": { "type": "number", "description": "Viewport Y coordinate (required unless 'selector' is provided)." },
           "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)." },
           "click_count": { "type": "integer", "minimum": 1, "description": "Number of clicks (default: 1)." },
-          "modifiers": { "type": "integer", "description": "Modifier key bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8)." }
-        },
-        "required": ["x", "y"]
+          "modifiers": { "description": "Modifier key bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8) or array of names (['Meta', 'Shift'])." }
+        }
       }
     },
     {
       "name": "ctauri_type_text",
-      "description": "Proxy cef_type_text to insert text into the focused element in a live CTauri CEF app.",
+      "description": "Proxy cef_type_text to insert text into the focused element (or an element matched by 'selector') in a live CTauri CEF app.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "session": { "type": "string", "description": "Optional PID, window_label, or '<pid>:<window_label>'." },
+          "selector": { "type": "string", "description": "Optional CSS selector to focus/click before inserting text." },
           "text": { "type": "string", "description": "Text to insert." }
         },
         "required": ["text"]
+      }
+    },
+    {
+      "name": "ctauri_press_key",
+      "description": "Proxy cef_press_key to dispatch a keyboard key press and release (Enter, Escape, Tab, arrows, shortcuts) in a live CTauri CEF app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session": { "type": "string", "description": "Optional PID, window_label, or '<pid>:<window_label>'." },
+          "key": { "type": "string", "description": "Key name (e.g. 'Enter', 'Escape', 'Tab', 'Backspace', 'ArrowDown', 'k')." },
+          "modifiers": { "description": "Optional modifier bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8) or array of names (e.g. ['Meta', 'Shift'])." },
+          "selector": { "type": "string", "description": "Optional CSS selector to focus before dispatching the key." }
+        },
+        "required": ["key"]
       }
     }
   ])
@@ -590,7 +749,7 @@ mod tests {
     let tools_resp =
       handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     for expected in [
       "ctauri_guide",
       "ctauri_plugins",
@@ -606,6 +765,7 @@ mod tests {
       "ctauri_network_logs",
       "ctauri_click",
       "ctauri_type_text",
+      "ctauri_press_key",
     ] {
       assert!(
         tools.iter().any(|t| t["name"] == expected),
@@ -728,7 +888,9 @@ mod tests {
     write_minimal_plist(&contents.join("Info.plist"), app_name);
     fs::create_dir_all(&macos).unwrap();
     fs::write(macos.join(app_name), b"#!/bin/sh\n").unwrap();
-    fs::create_dir_all(frameworks.join("Chromium Embedded Framework.framework")).unwrap();
+    let framework_dir = frameworks.join("Chromium Embedded Framework.framework");
+    fs::create_dir_all(&framework_dir).unwrap();
+    fs::write(framework_dir.join("Chromium Embedded Framework"), b"cef").unwrap();
 
     for suffix in ["", " (GPU)", " (Renderer)", " (Plugin)", " (Alerts)"] {
       if suffix == " (Alerts)" && !include_alerts_helper {
@@ -737,6 +899,9 @@ mod tests {
       let helper_bin = format!("{app_name} Helper{suffix}");
       let helper_contents = frameworks.join(format!("{helper_bin}.app")).join("Contents");
       write_minimal_plist(&helper_contents.join("Info.plist"), &helper_bin);
+      let helper_macos = helper_contents.join("MacOS");
+      fs::create_dir_all(&helper_macos).unwrap();
+      fs::write(helper_macos.join(&helper_bin), b"#!/bin/sh\n").unwrap();
     }
 
     app_dir
@@ -753,7 +918,9 @@ mod tests {
       valid_report.issues
     );
     assert_eq!(valid_report.helpers.len(), 5);
+    assert!(valid_report.helpers.iter().all(|h| h.binary_present));
     assert!(valid_report.cef_framework_present);
+    assert!(valid_report.cef_framework_binary_present);
     assert!(valid_report.main_binary_present);
 
     let broken_app = build_mock_app_bundle(&tmp.path().join("broken"), "Bricks", false);
@@ -774,63 +941,77 @@ mod tests {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
 
+    // Ephemeral dead port owned by a live PID to verify socket reachability pruning.
+    let dead_port_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_port_listener.local_addr().unwrap();
+    drop(dead_port_listener);
+
     let server = std::thread::spawn(move || {
-      let (mut stream, _) = listener.accept().unwrap();
-      let mut reader = BufReader::new(&mut stream);
-
-      let mut req_line = String::new();
-      reader.read_line(&mut req_line).unwrap();
-      assert!(req_line.starts_with("POST /mcp HTTP/1.1"));
-
-      let mut auth_header = None;
-      let mut host_header = None;
-      let mut content_len = 0usize;
-      loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
+      for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else {
           break;
+        };
+        let mut reader = BufReader::new(&mut stream);
+
+        let mut req_line = String::new();
+        let n = reader.read_line(&mut req_line).unwrap_or(0);
+        if n == 0 {
+          // TCP reachability probe closed immediately.
+          continue;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-          let lower = k.trim().to_ascii_lowercase();
-          if lower == "authorization" {
-            auth_header = Some(v.trim().to_string());
-          } else if lower == "host" {
-            host_header = Some(v.trim().to_string());
-          } else if lower == "content-length" {
-            content_len = v.trim().parse().unwrap();
+        assert!(req_line.starts_with("POST /mcp HTTP/1.1"));
+
+        let mut auth_header = None;
+        let mut host_header = None;
+        let mut content_len = 0usize;
+        loop {
+          let mut line = String::new();
+          reader.read_line(&mut line).unwrap();
+          let trimmed = line.trim_end_matches(['\r', '\n']);
+          if trimmed.is_empty() {
+            break;
+          }
+          if let Some((k, v)) = trimmed.split_once(':') {
+            let lower = k.trim().to_ascii_lowercase();
+            if lower == "authorization" {
+              auth_header = Some(v.trim().to_string());
+            } else if lower == "host" {
+              host_header = Some(v.trim().to_string());
+            } else if lower == "content-length" {
+              content_len = v.trim().parse().unwrap();
+            }
           }
         }
+
+        assert_eq!(host_header.as_deref(), Some(addr.to_string().as_str()));
+        assert_eq!(auth_header.as_deref(), Some("Bearer secret-token"));
+
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        let req_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(req_json["method"], "tools/call");
+        assert_eq!(req_json["params"]["name"], "cef_eval_js");
+        assert_eq!(req_json["params"]["arguments"]["expression"], "1 + 1");
+
+        let resp_body = serde_json::to_vec(&json!({
+          "jsonrpc": "2.0",
+          "id": req_json["id"],
+          "result": {
+            "content": [{ "type": "text", "text": "{\"value\":2}" }],
+            "isError": false
+          }
+        }))
+        .unwrap();
+
+        let head = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+          resp_body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&resp_body).unwrap();
+        stream.flush().unwrap();
+        break;
       }
-
-      assert_eq!(host_header.as_deref(), Some(addr.to_string().as_str()));
-      assert_eq!(auth_header.as_deref(), Some("Bearer secret-token"));
-
-      let mut body = vec![0u8; content_len];
-      reader.read_exact(&mut body).unwrap();
-      let req_json: Value = serde_json::from_slice(&body).unwrap();
-      assert_eq!(req_json["method"], "tools/call");
-      assert_eq!(req_json["params"]["name"], "cef_eval_js");
-      assert_eq!(req_json["params"]["arguments"]["expression"], "1 + 1");
-
-      let resp_body = serde_json::to_vec(&json!({
-        "jsonrpc": "2.0",
-        "id": req_json["id"],
-        "result": {
-          "content": [{ "type": "text", "text": "{\"value\":2}" }],
-          "isError": false
-        }
-      }))
-      .unwrap();
-
-      let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp_body.len()
-      );
-      stream.write_all(head.as_bytes()).unwrap();
-      stream.write_all(&resp_body).unwrap();
-      stream.flush().unwrap();
     });
 
     let tmp = TempDir::new().unwrap();
@@ -861,10 +1042,30 @@ mod tests {
     let stale_path = tmp.path().join("stale.json");
     fs::write(&stale_path, serde_json::to_string(&stale_session).unwrap()).unwrap();
 
+    // Unreachable socket session with a live PID should also be pruned.
+    let unreachable_session = cdp_proxy::SessionFile {
+      pid: live_pid,
+      app_name: "bricks".to_string(),
+      window_label: "closed".to_string(),
+      addr: dead_addr.to_string(),
+      token: None,
+      started_at_epoch_secs: 1_650_000_000,
+    };
+    let unreachable_path = tmp.path().join("unreachable.json");
+    fs::write(
+      &unreachable_path,
+      serde_json::to_string(&unreachable_session).unwrap(),
+    )
+    .unwrap();
+
     let sessions = cdp_proxy::list_sessions_in_dir(tmp.path()).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].pid, live_pid);
-    assert!(!stale_path.exists(), "stale session file should be pruned");
+    assert!(!stale_path.exists(), "stale PID session file should be pruned");
+    assert!(
+      !unreachable_path.exists(),
+      "unreachable socket session file should be pruned"
+    );
 
     let result = cdp_proxy::call_cdp_tool_in_dir(
       tmp.path(),
@@ -877,5 +1078,32 @@ mod tests {
     assert_eq!(result["content"][0]["text"], "{\"value\":2}");
 
     server.join().unwrap();
+  }
+
+  #[test]
+  fn base64_decoder_and_input_validation() {
+    assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+    assert_eq!(decode_base64("SGVs\nbG8h").unwrap(), b"Hello!");
+    assert_eq!(decode_base64("SGk=").unwrap(), b"Hi");
+    assert_eq!(decode_base64("QQ==").unwrap(), b"A");
+    assert_eq!(decode_base64("").unwrap(), b"");
+    assert!(decode_base64("!!!").is_err());
+    assert!(decode_base64("A").is_err());
+    assert!(decode_base64("==").is_err());
+    assert!(decode_base64("====").is_err());
+    assert!(decode_base64("AB=").is_err());
+    assert!(decode_base64("SGVsb").is_err());
+
+    let bad_click = handle_json_rpc_line(
+      r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"ctauri_click","arguments":{}}}"#,
+    )
+    .unwrap();
+    assert_eq!(bad_click["error"]["code"], -32602);
+
+    let bad_key = handle_json_rpc_line(
+      r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"ctauri_press_key","arguments":{"key":""}}}"#,
+    )
+    .unwrap();
+    assert_eq!(bad_key["error"]["code"], -32602);
   }
 }

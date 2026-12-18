@@ -321,16 +321,16 @@ pub struct ConsoleLogEntry {
   pub line_number: Option<u64>,
 }
 
-/// Captured network entry from `Network.requestWillBeSent` or `Network.responseReceived`.
+/// Captured network entry from `Network.requestWillBeSent`, `Network.responseReceived`, or `Network.loadingFailed`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkLogEntry {
-  /// `"request"` or `"response"`.
+  /// `"request"`, `"response"`, or `"failed"`.
   pub kind: String,
   /// CDP request identifier.
   pub request_id: String,
   /// Request or response URL.
   pub url: String,
-  /// HTTP method when available (requests).
+  /// HTTP method when available (requests, and correlated responses/failures).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub method: Option<String>,
   /// Resource type reported by CDP (e.g. `"Document"`, `"XHR"`, `"Fetch"`).
@@ -345,6 +345,9 @@ pub struct NetworkLogEntry {
   /// MIME type when available (responses).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub mime_type: Option<String>,
+  /// Error description when available (`Network.loadingFailed`).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub error_text: Option<String>,
   /// CDP timestamp when reported.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub timestamp: Option<f64>,
@@ -401,18 +404,63 @@ struct CdpMethodResult {
   result: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+struct TrackedRequestMeta {
+  url: String,
+  method: Option<String>,
+}
+
+#[derive(Debug)]
+struct BoundedRequestMetaMap {
+  capacity: usize,
+  order: VecDeque<String>,
+  entries: HashMap<String, TrackedRequestMeta>,
+}
+
+impl BoundedRequestMetaMap {
+  fn new(capacity: usize) -> Self {
+    Self {
+      capacity,
+      order: VecDeque::with_capacity(capacity.min(1024)),
+      entries: HashMap::new(),
+    }
+  }
+
+  fn insert(&mut self, request_id: String, meta: TrackedRequestMeta) {
+    if self.capacity == 0 || request_id.is_empty() {
+      return;
+    }
+    if !self.entries.contains_key(&request_id) {
+      while self.order.len() >= self.capacity {
+        if let Some(oldest) = self.order.pop_front() {
+          self.entries.remove(&oldest);
+        }
+      }
+      self.order.push_back(request_id.clone());
+    }
+    self.entries.insert(request_id, meta);
+  }
+
+  fn get(&self, request_id: &str) -> Option<&TrackedRequestMeta> {
+    self.entries.get(request_id)
+  }
+}
+
 struct CdpBridgeState {
   pending: Mutex<HashMap<i32, mpsc::Sender<CdpMethodResult>>>,
   console_logs: Mutex<BoundedRingBuffer<ConsoleLogEntry>>,
   network_logs: Mutex<BoundedRingBuffer<NetworkLogEntry>>,
+  request_meta: Mutex<BoundedRequestMetaMap>,
 }
 
 impl CdpBridgeState {
   fn new(max_console_logs: usize, max_network_logs: usize) -> Self {
+    let meta_capacity = max_network_logs.saturating_mul(2).max(128);
     Self {
       pending: Mutex::new(HashMap::new()),
       console_logs: Mutex::new(BoundedRingBuffer::new(max_console_logs)),
       network_logs: Mutex::new(BoundedRingBuffer::new(max_network_logs)),
+      request_meta: Mutex::new(BoundedRequestMetaMap::new(meta_capacity)),
     }
   }
 
@@ -451,6 +499,11 @@ impl CdpBridgeState {
           self.console_logs.lock().unwrap().push(entry);
         }
       }
+      "Runtime.exceptionThrown" => {
+        if let Some(entry) = parse_exception_thrown(params) {
+          self.console_logs.lock().unwrap().push(entry);
+        }
+      }
       "Log.entryAdded" => {
         if let Some(entry) = parse_log_entry_added(params) {
           self.console_logs.lock().unwrap().push(entry);
@@ -458,11 +511,35 @@ impl CdpBridgeState {
       }
       "Network.requestWillBeSent" => {
         if let Some(entry) = parse_network_request(params) {
+          self.request_meta.lock().unwrap().insert(
+            entry.request_id.clone(),
+            TrackedRequestMeta {
+              url: entry.url.clone(),
+              method: entry.method.clone(),
+            },
+          );
           self.network_logs.lock().unwrap().push(entry);
         }
       }
       "Network.responseReceived" => {
-        if let Some(entry) = parse_network_response(params) {
+        if let Some(mut entry) = parse_network_response(params) {
+          if let Some(meta) = self.request_meta.lock().unwrap().get(&entry.request_id) {
+            if entry.method.is_none() {
+              entry.method.clone_from(&meta.method);
+            }
+            if entry.url.is_empty() {
+              entry.url.clone_from(&meta.url);
+            }
+          }
+          self.network_logs.lock().unwrap().push(entry);
+        }
+      }
+      "Network.loadingFailed" => {
+        if let Some(mut entry) = parse_network_failed(params) {
+          if let Some(meta) = self.request_meta.lock().unwrap().get(&entry.request_id) {
+            entry.url.clone_from(&meta.url);
+            entry.method.clone_from(&meta.method);
+          }
           self.network_logs.lock().unwrap().push(entry);
         }
       }
@@ -533,6 +610,65 @@ fn format_remote_object(obj: &Value) -> String {
   }
 }
 
+fn parse_exception_thrown(params: &[u8]) -> Option<ConsoleLogEntry> {
+  let value: Value = serde_json::from_slice(params).ok()?;
+  let details = value.get("exceptionDetails")?;
+  let timestamp = value.get("timestamp").and_then(Value::as_f64);
+
+  let headline = details
+    .get("text")
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let ex_desc = details
+    .get("exception")
+    .map(format_remote_object)
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+  let text = match (headline, ex_desc) {
+    (Some(h), Some(d)) if d.contains(h) => d,
+    (Some(h), Some(d)) => format!("{h}: {d}"),
+    (Some(h), None) => h.to_string(),
+    (None, Some(d)) => d,
+    (None, None) => "Uncaught exception".to_string(),
+  };
+
+  let top_frame = details
+    .get("stackTrace")
+    .and_then(|st| st.get("callFrames"))
+    .and_then(Value::as_array)
+    .and_then(|frames| frames.first());
+  let url = details
+    .get("url")
+    .and_then(Value::as_str)
+    .filter(|u| !u.is_empty())
+    .or_else(|| {
+      top_frame
+        .and_then(|frame| frame.get("url"))
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    })
+    .map(ToOwned::to_owned);
+  let line_number = details
+    .get("lineNumber")
+    .and_then(Value::as_u64)
+    .or_else(|| {
+      top_frame
+        .and_then(|frame| frame.get("lineNumber"))
+        .and_then(Value::as_u64)
+    });
+
+  Some(ConsoleLogEntry {
+    source: "exception".to_string(),
+    level: "error".to_string(),
+    text,
+    timestamp,
+    url,
+    line_number,
+  })
+}
+
 fn parse_log_entry_added(params: &[u8]) -> Option<ConsoleLogEntry> {
   let value: Value = serde_json::from_slice(params).ok()?;
   let entry = value.get("entry")?;
@@ -601,6 +737,7 @@ fn parse_network_request(params: &[u8]) -> Option<NetworkLogEntry> {
     status: None,
     status_text: None,
     mime_type: None,
+    error_text: None,
     timestamp,
   })
 }
@@ -644,6 +781,51 @@ fn parse_network_response(params: &[u8]) -> Option<NetworkLogEntry> {
     status,
     status_text,
     mime_type,
+    error_text: None,
+    timestamp,
+  })
+}
+
+fn parse_network_failed(params: &[u8]) -> Option<NetworkLogEntry> {
+  let value: Value = serde_json::from_slice(params).ok()?;
+  let request_id = value
+    .get("requestId")
+    .and_then(Value::as_str)
+    .unwrap_or_default()
+    .to_string();
+  let resource_type = value
+    .get("type")
+    .and_then(Value::as_str)
+    .map(ToOwned::to_owned);
+  let timestamp = value.get("timestamp").and_then(Value::as_f64);
+
+  let error_text = value
+    .get("errorText")
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToOwned::to_owned)
+    .or_else(|| {
+      if value.get("canceled").and_then(Value::as_bool) == Some(true) {
+        Some("canceled".to_string())
+      } else {
+        value
+          .get("blockedReason")
+          .and_then(Value::as_str)
+          .map(|r| format!("blocked: {r}"))
+      }
+    });
+
+  Some(NetworkLogEntry {
+    kind: "failed".to_string(),
+    request_id,
+    url: String::new(),
+    method: None,
+    resource_type,
+    status: None,
+    status_text: None,
+    mime_type: None,
+    error_text,
     timestamp,
   })
 }
@@ -717,16 +899,6 @@ where
       run_accept_loop(listener, server_shutdown, server_token, backend);
     })
     .map_err(McpBridgeError::BindFailed)?;
-
-  log::info!(
-    "CEF MCP bridge listening on http://{}/mcp (auth_token={})",
-    local_addr,
-    if config.auth_token.is_some() {
-      "enabled"
-    } else {
-      "none"
-    }
-  );
 
   let app_name = webview.app_handle().package_info().name.clone();
   let window_label = webview.label().to_string();
@@ -915,6 +1087,17 @@ struct CefMcpBackend<R: Runtime> {
   cdp_timeout: Duration,
 }
 
+struct ElementRect {
+  x: f64,
+  y: f64,
+  doc_x: f64,
+  doc_y: f64,
+  width: f64,
+  height: f64,
+  cx: f64,
+  cy: f64,
+}
+
 impl<R> CefMcpBackend<R>
 where
   R: Runtime,
@@ -1010,6 +1193,150 @@ where
     ToolCallOutcome::Success(text_tool_result(text))
   }
 
+  fn resolve_element_rect(
+    &self,
+    selector: &str,
+    focus: bool,
+  ) -> Result<ElementRect, ToolCallOutcome> {
+    let selector_json = serde_json::to_string(selector).unwrap_or_else(|_| "null".to_string());
+    let script = format!(
+      r#"(() => {{
+  const selector = {selector_json};
+  const el = document.querySelector(selector);
+  if (!el) return {{ found: false }};
+  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {{
+    return {{ found: true, zeroSize: true }};
+  }}
+  if ({focus} && typeof el.focus === 'function') {{
+    el.focus({{ preventScroll: true }});
+  }}
+  return {{
+    found: true,
+    zeroSize: false,
+    x: rect.left,
+    y: rect.top,
+    docX: rect.left + window.scrollX,
+    docY: rect.top + window.scrollY,
+    width: rect.width,
+    height: rect.height,
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+  }};
+}})()"#
+    );
+
+    let eval_result = self
+      .call_cdp(
+        "Runtime.evaluate",
+        json!({
+          "expression": script,
+          "returnByValue": true,
+          "awaitPromise": false,
+        }),
+      )
+      .map_err(|err| ToolCallOutcome::ToolError(err.to_string()))?;
+
+    if let Some(exception) = eval_result.get("exceptionDetails") {
+      return Err(ToolCallOutcome::ToolError(format!(
+        "Selector lookup failed: {exception}"
+      )));
+    }
+
+    let val = eval_result
+      .get("result")
+      .and_then(|r| r.get("value"))
+      .unwrap_or(&eval_result);
+
+    if val.get("found").and_then(Value::as_bool) != Some(true) {
+      return Err(ToolCallOutcome::ToolError(format!(
+        "No element matches selector '{selector}'"
+      )));
+    }
+    if val.get("zeroSize").and_then(Value::as_bool) == Some(true) {
+      return Err(ToolCallOutcome::ToolError(format!(
+        "Element '{selector}' has zero size and cannot be targeted"
+      )));
+    }
+
+    let (Some(x), Some(y), Some(doc_x), Some(doc_y), Some(width), Some(height), Some(cx), Some(cy)) = (
+      val.get("x").and_then(Value::as_f64),
+      val.get("y").and_then(Value::as_f64),
+      val.get("docX").and_then(Value::as_f64),
+      val.get("docY").and_then(Value::as_f64),
+      val.get("width").and_then(Value::as_f64),
+      val.get("height").and_then(Value::as_f64),
+      val.get("cx").and_then(Value::as_f64),
+      val.get("cy").and_then(Value::as_f64),
+    ) else {
+      return Err(ToolCallOutcome::ToolError(format!(
+        "Failed to resolve bounding box for selector '{selector}'"
+      )));
+    };
+
+    Ok(ElementRect {
+      x,
+      y,
+      doc_x,
+      doc_y,
+      width,
+      height,
+      cx,
+      cy,
+    })
+  }
+
+  fn dispatch_mouse_click(
+    &self,
+    x: f64,
+    y: f64,
+    button: &str,
+    buttons_mask: i64,
+    click_count: u64,
+    modifiers: i64,
+  ) -> Result<(), McpBridgeError> {
+    self.call_cdp(
+      "Input.dispatchMouseEvent",
+      json!({
+        "type": "mouseMoved",
+        "x": x,
+        "y": y,
+        "button": "none",
+        "buttons": 0,
+        "modifiers": modifiers,
+      }),
+    )?;
+
+    self.call_cdp(
+      "Input.dispatchMouseEvent",
+      json!({
+        "type": "mousePressed",
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": buttons_mask,
+        "clickCount": click_count,
+        "modifiers": modifiers,
+      }),
+    )?;
+
+    self.call_cdp(
+      "Input.dispatchMouseEvent",
+      json!({
+        "type": "mouseReleased",
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": 0,
+        "clickCount": click_count,
+        "modifiers": modifiers,
+      }),
+    )?;
+
+    Ok(())
+  }
+
   fn dom_snapshot(&self, args: &Value) -> ToolCallOutcome {
     let selector = args.get("selector").and_then(Value::as_str);
     let max_html_chars = args
@@ -1021,11 +1348,6 @@ where
       .get("include_interactive")
       .and_then(Value::as_bool)
       .unwrap_or(true);
-
-    let document_node_id = self
-      .call_cdp("DOM.getDocument", json!({ "depth": 1, "pierce": false }))
-      .ok()
-      .and_then(|doc| doc.get("root")?.get("nodeId")?.as_i64());
 
     let selector_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_string());
     let script = format!(
@@ -1041,17 +1363,33 @@ where
   const truncated = html.length > maxChars;
   const interactive = includeInteractive
     ? Array.from(root.querySelectorAll("a,button,input,select,textarea,[role],[tabindex]"))
+        .filter((el) => {{
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const style = getComputedStyle(el);
+          return style.display !== "none" && style.visibility !== "hidden";
+        }})
         .slice(0, 200)
         .map((el) => {{
           const rect = el.getBoundingClientRect();
+          const inputType = el.getAttribute("type") || undefined;
+          const isPassword = inputType && inputType.toLowerCase() === "password";
+          const rawValue = typeof el.value === "string" && !isPassword ? el.value : undefined;
           return {{
             tag: el.tagName.toLowerCase(),
             id: el.id || undefined,
             role: el.getAttribute("role") || undefined,
             ariaLabel: el.getAttribute("aria-label") || undefined,
             name: el.getAttribute("name") || undefined,
-            type: el.getAttribute("type") || undefined,
-            text: (el.innerText || el.value || "").trim().slice(0, 120) || undefined,
+            type: inputType,
+            placeholder: el.getAttribute("placeholder") || undefined,
+            value: rawValue ? rawValue.slice(0, 120) : undefined,
+            disabled: el.disabled === true || el.getAttribute("aria-disabled") === "true" || undefined,
+            checked: typeof el.checked === "boolean" ? el.checked : undefined,
+            expanded: el.getAttribute("aria-expanded") || undefined,
+            text: (el.innerText || rawValue || "").trim().slice(0, 120) || undefined,
+            cx: Math.round(rect.left + rect.width / 2),
+            cy: Math.round(rect.top + rect.height / 2),
             rect: {{
               x: Math.round(rect.x),
               y: Math.round(rect.y),
@@ -1089,15 +1427,11 @@ where
       return ToolCallOutcome::ToolError(format!("DOM snapshot failed: {exception}"));
     }
 
-    let mut snapshot = eval_result
+    let snapshot = eval_result
       .get("result")
       .and_then(|r| r.get("value"))
       .cloned()
       .unwrap_or(eval_result);
-
-    if let (Some(node_id), Some(obj)) = (document_node_id, snapshot.as_object_mut()) {
-      obj.insert("documentNodeId".to_string(), json!(node_id));
-    }
 
     let text = serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| snapshot.to_string());
     ToolCallOutcome::Success(text_tool_result(text))
@@ -1131,8 +1465,65 @@ where
       "fromSurface".to_string(),
       json!(args.get("from_surface").and_then(Value::as_bool).unwrap_or(true)),
     );
-    if let Some(beyond) = args.get("capture_beyond_viewport").and_then(Value::as_bool) {
-      params.insert("captureBeyondViewport".to_string(), json!(beyond));
+    let beyond_viewport = args
+      .get("capture_beyond_viewport")
+      .and_then(Value::as_bool)
+      .unwrap_or(false);
+    if args.get("capture_beyond_viewport").is_some() {
+      params.insert("captureBeyondViewport".to_string(), json!(beyond_viewport));
+    }
+
+    if let Some(clip) = args.get("clip") {
+      let Some(clip_obj) = clip.as_object() else {
+        return ToolCallOutcome::InvalidParams("'clip' must be an object".into());
+      };
+      let (Some(x), Some(y), Some(width), Some(height)) = (
+        clip_obj.get("x").and_then(Value::as_f64),
+        clip_obj.get("y").and_then(Value::as_f64),
+        clip_obj.get("width").and_then(Value::as_f64),
+        clip_obj.get("height").and_then(Value::as_f64),
+      ) else {
+        return ToolCallOutcome::InvalidParams(
+          "'clip' requires numeric fields 'x', 'y', 'width', and 'height'".into(),
+        );
+      };
+      let scale = clip_obj.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+      if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !scale.is_finite()
+      {
+        return ToolCallOutcome::InvalidParams("'clip' fields must be finite numbers".into());
+      }
+      if width <= 0.0 || height <= 0.0 || scale <= 0.0 {
+        return ToolCallOutcome::InvalidParams(
+          "'clip' width, height, and scale must be > 0".into(),
+        );
+      }
+      params.insert(
+        "clip".to_string(),
+        json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale }),
+      );
+    } else if let Some(selector) = args
+      .get("selector")
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      let rect = match self.resolve_element_rect(selector, false) {
+        Ok(rect) => rect,
+        Err(outcome) => return outcome,
+      };
+      let (clip_x, clip_y) = if beyond_viewport {
+        (rect.doc_x, rect.doc_y)
+      } else {
+        (rect.x, rect.y)
+      };
+      params.insert(
+        "clip".to_string(),
+        json!({ "x": clip_x, "y": clip_y, "width": rect.width, "height": rect.height, "scale": 1.0 }),
+      );
     }
 
     let result = match self.call_cdp("Page.captureScreenshot", Value::Object(params)) {
@@ -1193,6 +1584,9 @@ where
   fn network_logs(&self, args: &Value) -> ToolCallOutcome {
     let url_contains = args.get("url_contains").and_then(Value::as_str);
     let method_filter = args.get("method").and_then(Value::as_str);
+    let kind_filter = args.get("kind").and_then(Value::as_str);
+    let status_filter = args.get("status").and_then(Value::as_u64);
+    let resource_type_filter = args.get("resource_type").and_then(Value::as_str);
     let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
     let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
 
@@ -1210,7 +1604,15 @@ where
             .as_deref()
             .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
         });
-        url_ok && method_ok
+        let kind_ok = kind_filter.is_none_or(|expected| entry.kind.eq_ignore_ascii_case(expected));
+        let status_ok = status_filter.is_none_or(|expected| entry.status == Some(expected));
+        let resource_type_ok = resource_type_filter.is_none_or(|expected| {
+          entry
+            .resource_type
+            .as_deref()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        });
+        url_ok && method_ok && kind_ok && status_ok && resource_type_ok
       })
       .collect();
     if let Some(limit) = limit
@@ -1234,15 +1636,33 @@ where
   }
 
   fn click(&self, args: &Value) -> ToolCallOutcome {
-    let Some(x) = args.get("x").and_then(Value::as_f64) else {
-      return ToolCallOutcome::InvalidParams("missing required numeric field 'x'".into());
+    let selector = args
+      .get("selector")
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+
+    let (x, y) = if let Some(sel) = selector {
+      match self.resolve_element_rect(sel, false) {
+        Ok(rect) => (rect.cx, rect.cy),
+        Err(outcome) => return outcome,
+      }
+    } else {
+      let Some(x) = args.get("x").and_then(Value::as_f64) else {
+        return ToolCallOutcome::InvalidParams(
+          "provide either 'selector' or numeric coordinates 'x' and 'y'".into(),
+        );
+      };
+      let Some(y) = args.get("y").and_then(Value::as_f64) else {
+        return ToolCallOutcome::InvalidParams(
+          "provide either 'selector' or numeric coordinates 'x' and 'y'".into(),
+        );
+      };
+      if !x.is_finite() || !y.is_finite() {
+        return ToolCallOutcome::InvalidParams("coordinates 'x' and 'y' must be finite".into());
+      }
+      (x, y)
     };
-    let Some(y) = args.get("y").and_then(Value::as_f64) else {
-      return ToolCallOutcome::InvalidParams("missing required numeric field 'y'".into());
-    };
-    if !x.is_finite() || !y.is_finite() {
-      return ToolCallOutcome::InvalidParams("coordinates 'x' and 'y' must be finite".into());
-    }
 
     let button = args
       .get("button")
@@ -1263,40 +1683,19 @@ where
       .and_then(Value::as_u64)
       .unwrap_or(1)
       .max(1);
-    let modifiers = args.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
+    let modifiers = match parse_modifiers(args.get("modifiers")) {
+      Ok(m) => m,
+      Err(msg) => return ToolCallOutcome::InvalidParams(msg),
+    };
 
-    if let Err(err) = self.call_cdp(
-      "Input.dispatchMouseEvent",
-      json!({
-        "type": "mousePressed",
-        "x": x,
-        "y": y,
-        "button": button,
-        "buttons": buttons_mask,
-        "clickCount": click_count,
-        "modifiers": modifiers,
-      }),
-    ) {
-      return ToolCallOutcome::ToolError(err.to_string());
-    }
-
-    if let Err(err) = self.call_cdp(
-      "Input.dispatchMouseEvent",
-      json!({
-        "type": "mouseReleased",
-        "x": x,
-        "y": y,
-        "button": button,
-        "buttons": 0,
-        "clickCount": click_count,
-        "modifiers": modifiers,
-      }),
-    ) {
+    if let Err(err) = self.dispatch_mouse_click(x, y, button, buttons_mask, click_count, modifiers)
+    {
       return ToolCallOutcome::ToolError(err.to_string());
     }
 
     let payload = json!({
       "clicked": true,
+      "selector": selector,
       "x": x,
       "y": y,
       "button": button,
@@ -1309,6 +1708,21 @@ where
     let Some(text) = args.get("text").and_then(Value::as_str) else {
       return ToolCallOutcome::InvalidParams("missing required string field 'text'".into());
     };
+    let selector = args
+      .get("selector")
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+
+    if let Some(sel) = selector {
+      let rect = match self.resolve_element_rect(sel, true) {
+        Ok(rect) => rect,
+        Err(outcome) => return outcome,
+      };
+      if let Err(err) = self.dispatch_mouse_click(rect.cx, rect.cy, "left", 1, 1, 0) {
+        return ToolCallOutcome::ToolError(err.to_string());
+      }
+    }
 
     if let Err(err) = self.call_cdp("Input.insertText", json!({ "text": text })) {
       return ToolCallOutcome::ToolError(err.to_string());
@@ -1316,6 +1730,101 @@ where
 
     let payload = json!({
       "inserted_chars": text.chars().count(),
+      "selector": selector,
+    });
+    ToolCallOutcome::Success(text_tool_result(payload.to_string()))
+  }
+
+  fn press_key(&self, args: &Value) -> ToolCallOutcome {
+    let Some(raw_key) = args.get("key").and_then(Value::as_str) else {
+      return ToolCallOutcome::InvalidParams("missing required string field 'key'".into());
+    };
+    if raw_key.is_empty() {
+      return ToolCallOutcome::InvalidParams("'key' must not be empty".into());
+    }
+
+    let modifiers = match parse_modifiers(args.get("modifiers")) {
+      Ok(m) => m,
+      Err(msg) => return ToolCallOutcome::InvalidParams(msg),
+    };
+
+    let selector = args
+      .get("selector")
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+
+    if let Some(sel) = selector {
+      if let Err(outcome) = self.resolve_element_rect(sel, true) {
+        return outcome;
+      }
+    }
+
+    let spec = resolve_key_spec(raw_key);
+    let has_non_shift_modifier = (modifiers & !8) != 0;
+    let send_text = spec.text.as_deref().filter(|_| !has_non_shift_modifier);
+
+    let mut down_params = serde_json::Map::new();
+    down_params.insert(
+      "type".to_string(),
+      json!(if send_text.is_some() { "keyDown" } else { "rawKeyDown" }),
+    );
+    down_params.insert("key".to_string(), json!(spec.key));
+    if !spec.code.is_empty() {
+      down_params.insert("code".to_string(), json!(spec.code));
+    }
+    if spec.windows_virtual_key_code != 0 {
+      down_params.insert(
+        "windowsVirtualKeyCode".to_string(),
+        json!(spec.windows_virtual_key_code),
+      );
+      down_params.insert(
+        "nativeVirtualKeyCode".to_string(),
+        json!(spec.windows_virtual_key_code),
+      );
+    }
+    if modifiers != 0 {
+      down_params.insert("modifiers".to_string(), json!(modifiers));
+    }
+    if let Some(text) = send_text {
+      down_params.insert("text".to_string(), json!(text));
+      down_params.insert("unmodifiedText".to_string(), json!(text));
+    }
+
+    if let Err(err) = self.call_cdp("Input.dispatchKeyEvent", Value::Object(down_params)) {
+      return ToolCallOutcome::ToolError(err.to_string());
+    }
+
+    let mut up_params = serde_json::Map::new();
+    up_params.insert("type".to_string(), json!("keyUp"));
+    up_params.insert("key".to_string(), json!(spec.key));
+    if !spec.code.is_empty() {
+      up_params.insert("code".to_string(), json!(spec.code));
+    }
+    if spec.windows_virtual_key_code != 0 {
+      up_params.insert(
+        "windowsVirtualKeyCode".to_string(),
+        json!(spec.windows_virtual_key_code),
+      );
+      up_params.insert(
+        "nativeVirtualKeyCode".to_string(),
+        json!(spec.windows_virtual_key_code),
+      );
+    }
+    if modifiers != 0 {
+      up_params.insert("modifiers".to_string(), json!(modifiers));
+    }
+
+    if let Err(err) = self.call_cdp("Input.dispatchKeyEvent", Value::Object(up_params)) {
+      return ToolCallOutcome::ToolError(err.to_string());
+    }
+
+    let payload = json!({
+      "pressed": true,
+      "key": spec.key,
+      "code": spec.code,
+      "modifiers": modifiers,
+      "selector": selector,
     });
     ToolCallOutcome::Success(text_tool_result(payload.to_string()))
   }
@@ -1376,8 +1885,188 @@ where
       "cef_network_logs" => self.network_logs(&args),
       "cef_click" => self.click(&args),
       "cef_type_text" => self.type_text(&args),
+      "cef_press_key" => self.press_key(&args),
       "cef_window_state" => self.window_state(),
       other => ToolCallOutcome::InvalidParams(format!("unknown tool: {other}")),
+    }
+  }
+}
+
+struct KeySpec {
+  key: String,
+  code: String,
+  windows_virtual_key_code: i64,
+  text: Option<String>,
+}
+
+fn parse_modifiers(value: Option<&Value>) -> Result<i64, String> {
+  let Some(val) = value else {
+    return Ok(0);
+  };
+  if let Some(bits) = val.as_i64() {
+    if !(0..=15).contains(&bits) {
+      return Err("'modifiers' bitfield must be between 0 and 15".to_string());
+    }
+    return Ok(bits);
+  }
+  let Some(arr) = val.as_array() else {
+    return Err("'modifiers' must be an integer bitfield or array of modifier names".to_string());
+  };
+  let mut mask = 0i64;
+  for item in arr {
+    let Some(name) = item.as_str() else {
+      return Err("'modifiers' array items must be strings".to_string());
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+      "alt" | "option" => mask |= 1,
+      "ctrl" | "control" => mask |= 2,
+      "meta" | "cmd" | "command" | "super" => mask |= 4,
+      "shift" => mask |= 8,
+      other => {
+        return Err(format!(
+          "unknown modifier '{other}'; expected Alt, Ctrl, Meta/Cmd, or Shift"
+        ));
+      }
+    }
+  }
+  Ok(mask)
+}
+
+fn resolve_key_spec(raw: &str) -> KeySpec {
+  match raw {
+    "Enter" => KeySpec {
+      key: "Enter".into(),
+      code: "Enter".into(),
+      windows_virtual_key_code: 13,
+      text: Some("\r".into()),
+    },
+    "Tab" => KeySpec {
+      key: "Tab".into(),
+      code: "Tab".into(),
+      windows_virtual_key_code: 9,
+      text: None,
+    },
+    "Escape" | "Esc" => KeySpec {
+      key: "Escape".into(),
+      code: "Escape".into(),
+      windows_virtual_key_code: 27,
+      text: None,
+    },
+    "Backspace" => KeySpec {
+      key: "Backspace".into(),
+      code: "Backspace".into(),
+      windows_virtual_key_code: 8,
+      text: None,
+    },
+    "Delete" => KeySpec {
+      key: "Delete".into(),
+      code: "Delete".into(),
+      windows_virtual_key_code: 46,
+      text: None,
+    },
+    "ArrowLeft" => KeySpec {
+      key: "ArrowLeft".into(),
+      code: "ArrowLeft".into(),
+      windows_virtual_key_code: 37,
+      text: None,
+    },
+    "ArrowUp" => KeySpec {
+      key: "ArrowUp".into(),
+      code: "ArrowUp".into(),
+      windows_virtual_key_code: 38,
+      text: None,
+    },
+    "ArrowRight" => KeySpec {
+      key: "ArrowRight".into(),
+      code: "ArrowRight".into(),
+      windows_virtual_key_code: 39,
+      text: None,
+    },
+    "ArrowDown" => KeySpec {
+      key: "ArrowDown".into(),
+      code: "ArrowDown".into(),
+      windows_virtual_key_code: 40,
+      text: None,
+    },
+    "Home" => KeySpec {
+      key: "Home".into(),
+      code: "Home".into(),
+      windows_virtual_key_code: 36,
+      text: None,
+    },
+    "End" => KeySpec {
+      key: "End".into(),
+      code: "End".into(),
+      windows_virtual_key_code: 35,
+      text: None,
+    },
+    "PageUp" => KeySpec {
+      key: "PageUp".into(),
+      code: "PageUp".into(),
+      windows_virtual_key_code: 33,
+      text: None,
+    },
+    "PageDown" => KeySpec {
+      key: "PageDown".into(),
+      code: "PageDown".into(),
+      windows_virtual_key_code: 34,
+      text: None,
+    },
+    "Space" | " " => KeySpec {
+      key: " ".into(),
+      code: "Space".into(),
+      windows_virtual_key_code: 32,
+      text: Some(" ".into()),
+    },
+    other => {
+      if let Some(rest) = other.strip_prefix('F').or_else(|| other.strip_prefix('f'))
+        && let Ok(num) = rest.parse::<i64>()
+        && (1..=12).contains(&num)
+      {
+        let canonical = format!("F{num}");
+        return KeySpec {
+          key: canonical.clone(),
+          code: canonical,
+          windows_virtual_key_code: 111 + num,
+          text: None,
+        };
+      }
+      let mut chars = other.chars();
+      if let (Some(ch), None) = (chars.next(), chars.next()) {
+        let (code, vk) = if ch.is_ascii_alphabetic() {
+          let upper = ch.to_ascii_uppercase();
+          (format!("Key{upper}"), upper as i64)
+        } else if ch.is_ascii_digit() {
+          (format!("Digit{ch}"), ch as i64)
+        } else {
+          match ch {
+            '/' | '?' => ("Slash".to_string(), 191),
+            '-' | '_' => ("Minus".to_string(), 189),
+            '=' | '+' => ("Equal".to_string(), 187),
+            '[' | '{' => ("BracketLeft".to_string(), 219),
+            ']' | '}' => ("BracketRight".to_string(), 221),
+            '\\' | '|' => ("Backslash".to_string(), 220),
+            ';' | ':' => ("Semicolon".to_string(), 186),
+            '\'' | '"' => ("Quote".to_string(), 222),
+            ',' | '<' => ("Comma".to_string(), 188),
+            '.' | '>' => ("Period".to_string(), 190),
+            '`' | '~' => ("Backquote".to_string(), 192),
+            _ => (String::new(), 0),
+          }
+        };
+        return KeySpec {
+          key: other.to_string(),
+          code,
+          windows_virtual_key_code: vk,
+          text: Some(other.to_string()),
+        };
+      }
+      KeySpec {
+        key: other.to_string(),
+        code: String::new(),
+        windows_virtual_key_code: 0,
+        text: None,
+      }
     }
   }
 }
@@ -1438,13 +2127,26 @@ fn mcp_tool_definitions() -> Value {
           "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default: png)." },
           "quality": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Compression quality for jpeg/webp (0-100)." },
           "from_surface": { "type": "boolean", "description": "Capture from the surface rather than the view (default: true)." },
-          "capture_beyond_viewport": { "type": "boolean", "description": "Capture beyond the viewport (default: false)." }
+          "capture_beyond_viewport": { "type": "boolean", "description": "Capture beyond the viewport (default: false)." },
+          "selector": { "type": "string", "description": "Optional CSS selector to crop the screenshot to that element." },
+          "clip": {
+            "type": "object",
+            "description": "Optional viewport clip region { x, y, width, height, scale? }.",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "width": { "type": "number" },
+              "height": { "type": "number" },
+              "scale": { "type": "number" }
+            },
+            "required": ["x", "y", "width", "height"]
+          }
         }
       }
     },
     {
       "name": "cef_console_logs",
-      "description": "Read captured browser console and log entries from the bounded ring buffer.",
+      "description": "Read captured browser console, log, and uncaught exception entries from the bounded ring buffer.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1456,12 +2158,15 @@ fn mcp_tool_definitions() -> Value {
     },
     {
       "name": "cef_network_logs",
-      "description": "Read captured network request and response events from the bounded ring buffer.",
+      "description": "Read captured network request, response, and failure events from the bounded ring buffer.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "url_contains": { "type": "string", "description": "Optional substring filter on URL." },
           "method": { "type": "string", "description": "Optional HTTP method filter (e.g. GET, POST)." },
+          "kind": { "type": "string", "enum": ["request", "response", "failed"], "description": "Optional event kind filter." },
+          "status": { "type": "integer", "description": "Optional HTTP status code filter (e.g. 200, 404, 500)." },
+          "resource_type": { "type": "string", "description": "Optional case-insensitive CDP resource type filter (e.g. Fetch, XHR, Document)." },
           "limit": { "type": "integer", "minimum": 0, "description": "Maximum number of recent entries to return." },
           "clear": { "type": "boolean", "description": "Clear buffered entries after reading (default: false)." }
         }
@@ -1469,28 +2174,42 @@ fn mcp_tool_definitions() -> Value {
     },
     {
       "name": "cef_click",
-      "description": "Dispatch a mouse press and release click at viewport coordinates via CDP Input.dispatchMouseEvent.",
+      "description": "Dispatch a mouse move, press, and release click at a CSS selector or viewport coordinates via CDP Input.dispatchMouseEvent.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "x": { "type": "number", "description": "Viewport X coordinate." },
-          "y": { "type": "number", "description": "Viewport Y coordinate." },
+          "selector": { "type": "string", "description": "Optional CSS selector to scroll into view and click at its center." },
+          "x": { "type": "number", "description": "Viewport X coordinate (required unless 'selector' is provided)." },
+          "y": { "type": "number", "description": "Viewport Y coordinate (required unless 'selector' is provided)." },
           "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)." },
           "click_count": { "type": "integer", "minimum": 1, "description": "Number of clicks (default: 1)." },
-          "modifiers": { "type": "integer", "description": "Modifier key bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8)." }
-        },
-        "required": ["x", "y"]
+          "modifiers": { "description": "Modifier key bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8) or array of names (['Meta', 'Shift'])." }
+        }
       }
     },
     {
       "name": "cef_type_text",
-      "description": "Insert text into the focused element via CDP Input.insertText.",
+      "description": "Insert text into the focused element (or an element matched by 'selector') via CDP Input.insertText.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "selector": { "type": "string", "description": "Optional CSS selector to focus/click before inserting text." },
           "text": { "type": "string", "description": "Text to insert." }
         },
         "required": ["text"]
+      }
+    },
+    {
+      "name": "cef_press_key",
+      "description": "Dispatch a keyboard key press and release (Enter, Escape, Tab, arrows, shortcuts) via CDP Input.dispatchKeyEvent.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string", "description": "Key name (e.g. 'Enter', 'Escape', 'Tab', 'Backspace', 'ArrowDown', 'k')." },
+          "modifiers": { "description": "Optional modifier bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8) or array of names (e.g. ['Meta', 'Shift'])." },
+          "selector": { "type": "string", "description": "Optional CSS selector to focus before dispatching the key." }
+        },
+        "required": ["key"]
       }
     },
     {
@@ -2120,6 +2839,7 @@ mod tests {
         "cef_network_logs",
         "cef_click",
         "cef_type_text",
+        "cef_press_key",
         "cef_window_state",
       ]
     );
@@ -2220,7 +2940,115 @@ mod tests {
       assert_eq!(snapshot[0].request_id, "r-3");
       assert_eq!(snapshot[1].kind, "response");
       assert_eq!(snapshot[1].status, Some(200));
+      assert_eq!(snapshot[1].method.as_deref(), Some("GET"));
     }
+  }
+
+  #[test]
+  fn exception_thrown_and_network_failure_correlation() {
+    let state = CdpBridgeState::new(10, 10);
+
+    let exception_params = serde_json::to_vec(&json!({
+      "timestamp": 10.0,
+      "exceptionDetails": {
+        "text": "Uncaught",
+        "url": "http://localhost:5173/app.js",
+        "lineNumber": 12,
+        "exception": {
+          "type": "object",
+          "subtype": "error",
+          "description": "TypeError: cannot read property 'foo' of undefined"
+        }
+      }
+    }))
+    .unwrap();
+    state.handle_protocol(DevToolsProtocol::Event {
+      method: "Runtime.exceptionThrown".to_string(),
+      params: exception_params,
+    });
+
+    let console_entries = state.console_logs.lock().unwrap().snapshot();
+    assert_eq!(console_entries.len(), 1);
+    assert_eq!(console_entries[0].source, "exception");
+    assert_eq!(console_entries[0].level, "error");
+    assert!(console_entries[0].text.contains("TypeError: cannot read property 'foo'"));
+    assert_eq!(console_entries[0].line_number, Some(12));
+
+    let req_params = serde_json::to_vec(&json!({
+      "requestId": "req-fail",
+      "timestamp": 20.0,
+      "type": "Fetch",
+      "request": {
+        "url": "https://api.example.test/submit",
+        "method": "POST"
+      }
+    }))
+    .unwrap();
+    state.handle_protocol(DevToolsProtocol::Event {
+      method: "Network.requestWillBeSent".to_string(),
+      params: req_params,
+    });
+
+    let fail_params = serde_json::to_vec(&json!({
+      "requestId": "req-fail",
+      "timestamp": 21.0,
+      "type": "Fetch",
+      "errorText": "net::ERR_CONNECTION_REFUSED"
+    }))
+    .unwrap();
+    state.handle_protocol(DevToolsProtocol::Event {
+      method: "Network.loadingFailed".to_string(),
+      params: fail_params,
+    });
+
+    let net_entries = state.network_logs.lock().unwrap().snapshot();
+    assert_eq!(net_entries.len(), 2);
+    assert_eq!(net_entries[1].kind, "failed");
+    assert_eq!(net_entries[1].url, "https://api.example.test/submit");
+    assert_eq!(net_entries[1].method.as_deref(), Some("POST"));
+    assert_eq!(
+      net_entries[1].error_text.as_deref(),
+      Some("net::ERR_CONNECTION_REFUSED")
+    );
+  }
+
+  #[test]
+  fn key_spec_and_modifiers_parsing() {
+    assert_eq!(parse_modifiers(None).unwrap(), 0);
+    assert_eq!(parse_modifiers(Some(&json!(6))).unwrap(), 6);
+    assert_eq!(
+      parse_modifiers(Some(&json!(["Meta", "Shift"]))).unwrap(),
+      12
+    );
+    assert_eq!(
+      parse_modifiers(Some(&json!(["ctrl", "alt"]))).unwrap(),
+      3
+    );
+    assert!(parse_modifiers(Some(&json!(["bogus"]))).is_err());
+    assert!(parse_modifiers(Some(&json!(-1))).is_err());
+    assert!(parse_modifiers(Some(&json!(16))).is_err());
+
+    let enter = resolve_key_spec("Enter");
+    assert_eq!(enter.key, "Enter");
+    assert_eq!(enter.windows_virtual_key_code, 13);
+    assert_eq!(enter.text.as_deref(), Some("\r"));
+
+    let k = resolve_key_spec("k");
+    assert_eq!(k.key, "k");
+    assert_eq!(k.code, "KeyK");
+    assert_eq!(k.windows_virtual_key_code, 75);
+
+    let slash = resolve_key_spec("/");
+    assert_eq!(slash.code, "Slash");
+    assert_eq!(slash.windows_virtual_key_code, 191);
+
+    let f5 = resolve_key_spec("f5");
+    assert_eq!(f5.key, "F5");
+    assert_eq!(f5.windows_virtual_key_code, 116);
+
+    let esc = resolve_key_spec("Escape");
+    assert_eq!(esc.windows_virtual_key_code, 27);
+    assert!(esc.text.is_none());
   }
 
   #[test]
